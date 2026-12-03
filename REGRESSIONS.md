@@ -46,6 +46,13 @@ charging code.
   resumes normally. The battery may update a few seconds later; the cursor
   takes priority. A device that has just appeared is still read immediately —
   the settle only applies to input returning after ≥ 60 s idle.
+- **An input pause probes with one charging command, not a full read.** At
+  `DOCK_DETECT_IDLE` (8 s) the tray marks a one-shot dock probe; the scheduler
+  turns it into a `ChargeProbe`, the cheapest read that can notice a mouse just
+  placed on the dock. A full two-command RF read runs only when a poll is
+  already due, the charging state actually changed, or the cheap probe failed.
+  A full read on every 8 s pause used to still be in flight when the user
+  resumed moving, which made short pauses feel jittery.
 - **The firmware power-save timeout is raised to 900 s once per run.** The
   factory value is 120 s, which is exactly the "first movement after 2-3
   minutes lags" report: the mouse is asleep before the user comes back. After

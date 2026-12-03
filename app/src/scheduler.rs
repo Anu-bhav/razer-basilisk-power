@@ -88,6 +88,9 @@ pub struct DeviceView {
     pub wants_charge_probe: bool,
     /// The global adaptive poll says a full read is due this tick.
     pub poll_due: bool,
+    /// An input pause just began: one cheap charging check can notice a mouse
+    /// that was just put on the dock without a full RF read.
+    pub dock_probe_due: bool,
     /// The global charge-probe timer says a probe is due this tick.
     pub charge_probe_due: bool,
     /// This device just appeared (or was just re-enumerated).
@@ -147,7 +150,8 @@ impl DeviceView {
     ///    read, so a sleeping mouse costs ~120 ms instead of seconds.
     /// 4. **Wake retry** — a stale device whose backoff says "try again now".
     /// 5. **Poll** — the adaptive full-read cadence.
-    /// 6. **Charge probe** — the cheap one-command charging check.
+    /// 6. **Dock probe** — the one-command charging check after an input pause.
+    /// 7. **Charge probe** — the regular one-command charging check.
     pub fn next_read(&self, now: Instant) -> Option<Decision> {
         // The relay floor wins over everything: never read early.
         if !self.read_due(now) {
@@ -195,7 +199,18 @@ impl DeviceView {
             });
         }
 
-        // 6. The cheap charging-only probe.
+        // 6. An input pause just began. One charging command can tell us
+        // whether the mouse was just placed on the dock; a full battery read
+        // here would still be running when the user starts moving again.
+        // A due poll already covers the charging flag, so it wins above.
+        if self.dock_probe_due && !self.stale {
+            return Some(Decision {
+                kind: ReadKind::ChargeProbe,
+                reason: "dock probe",
+            });
+        }
+
+        // 7. The cheap charging-only probe.
         if self.charge_probe_due && !self.stale && self.wants_charge_probe {
             return Some(Decision {
                 kind: ReadKind::ChargeProbe,
@@ -226,6 +241,7 @@ mod tests {
             last_read: Some(now),
             wants_charge_probe: false,
             poll_due: false,
+            dock_probe_due: false,
             charge_probe_due: false,
             just_connected: false,
             wake_retry_due: false,
@@ -518,5 +534,74 @@ mod tests {
         // A brand-new device must still be read immediately; the settle only
         // suppresses reads caused by returning from idle.
         assert_eq!(v.next_read(now).map(|d| d.kind), Some(ReadKind::Full));
+    }
+
+    #[test]
+    fn idle_dock_probe_uses_the_cheap_charge_probe() {
+        let now = Instant::now();
+        let v = DeviceView {
+            dock_probe_due: true,
+            last_read: Some(now - secs(10)),
+            ..healthy(now)
+        };
+        assert_eq!(
+            v.next_read(now),
+            Some(Decision {
+                kind: ReadKind::ChargeProbe,
+                reason: "dock probe"
+            })
+        );
+    }
+
+    #[test]
+    fn idle_dock_probe_yields_to_a_due_poll() {
+        let now = Instant::now();
+        let v = DeviceView {
+            dock_probe_due: true,
+            poll_due: true,
+            last_read: Some(now - secs(10)),
+            ..healthy(now)
+        };
+        // A full read already covers the charging flag; do not spend an
+        // extra command on the probe first.
+        assert_eq!(v.next_read(now).map(|d| d.kind), Some(ReadKind::Full));
+    }
+
+    #[test]
+    fn idle_dock_probe_waits_for_the_relay_floor() {
+        let now = Instant::now();
+        let v = DeviceView {
+            dock_probe_due: true,
+            last_read: Some(now - secs(1)),
+            ..healthy(now)
+        };
+        assert_eq!(v.next_read(now), None);
+    }
+
+    #[test]
+    fn idle_dock_probe_is_skipped_while_stale() {
+        let now = Instant::now();
+        let v = DeviceView {
+            dock_probe_due: true,
+            stale: true,
+            link_checked: Some(now),
+            last_read: Some(now - secs(10)),
+            ..healthy(now)
+        };
+        // A stale dock must go through the link/wake path, not a charging
+        // command on a relay that is not answering.
+        assert_eq!(v.next_read(now), None);
+    }
+
+    #[test]
+    fn idle_dock_probe_waits_for_the_wake_settle() {
+        let now = Instant::now();
+        let v = DeviceView {
+            dock_probe_due: true,
+            input_settled: false,
+            last_read: Some(now - secs(10)),
+            ..healthy(now)
+        };
+        assert_eq!(v.next_read(now), None);
     }
 }

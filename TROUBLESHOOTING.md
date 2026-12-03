@@ -193,9 +193,27 @@ heartbeat before every read; both made the contention worse.
 The tray now keeps each read well under half a second (3 tries × 150 ms),
 re-enumerates every 5 s, only sends the heartbeat when the reading is stale
 or before the first read, and coalesces every read trigger to at most one read
-per device per 5 s. If the stutter persists, check that no other tool
-(Synapse, OpenRGB, the LED picker mid-drag) is holding the dock's HID handle:
-only one process should talk to the relay at a time.
+per device per 5 s.
+
+v1.0.8 also stopped a full battery read on every 8-second input pause. That
+probe is now a single charging command; a full two-command read only follows if
+charging actually started. Previously the read was still in flight when the
+user resumed moving, so short pauses felt jittery.
+
+If the stutter persists, narrow it down:
+
+- Note the exact times the cursor stutters and compare them with
+  `%LOCALAPPDATA%\BasiliskPower\basilisk-power.log`. A full read logs
+  `battery level:`; the pause probe logs `Input idle, checking for dock drop`
+  and normally has no battery line after it.
+- Close OpenRGB, Razer Synapse, and the LED picker one at a time. OpenRGB's
+  Razer detectors include the Basilisk V3 Pro and Mouse Dock Pro; if it is
+  running, it may hold the same HID interface.
+- Move the dock to a rear USB port directly on the motherboard, away from
+  USB 3.0 hubs and 2.4 GHz receivers.
+- If the stutter is perfectly regular (for example every 5 s) even while moving
+  continuously, it is more likely USB/RF interference or another HID tool than
+  the battery poll: at a healthy level the tray's adaptive poll is hours apart.
 
 ## The time estimates look odd
 

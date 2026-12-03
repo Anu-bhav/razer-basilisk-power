@@ -192,6 +192,9 @@ pub struct MemoryDevice {
     /// When this device was last read over HID. All read triggers are gated on
     /// `MIN_READ_INTERVAL` so the dock's RF relay is never monopolised.
     last_read: Option<Instant>,
+    /// An input pause just began. The next read should be the cheap charging
+    /// check so a mouse placed on the dock is noticed without a full RF read.
+    dock_probe_due: bool,
     /// The firmware power-save timeout has been checked this run.
     idle_time_checked: bool,
     pub is_charging: bool,
@@ -236,6 +239,7 @@ impl MemoryDevice {
             link_down_warned: false,
             last_reset: None,
             last_read: None,
+            dock_probe_due: false,
             idle_time_checked: false,
             is_charging: false,
             full_notified: false,
@@ -602,11 +606,16 @@ impl TrayApp {
                     next_battery_poll = now + scheduler::WAKE_SETTLE;
                 }
                 let input_settled = wake_settle_until.is_none_or(|until| now >= until);
-                // The moment input stops, the mouse was likely just docked —
-                // probe now instead of waiting out the next scheduled poll.
+                // The moment input stops, the mouse may have just been put on
+                // the dock. Ask only for the charging flag: a full battery read
+                // here is still running when the user starts moving again,
+                // which makes short pauses feel jittery. If charging actually
+                // started, the transition below forces the full read.
                 if idle_now && !system_was_idle {
-                    info!("Input idle, probing for dock drop");
-                    force_refresh = true;
+                    info!("Input idle, checking for dock drop");
+                    guard
+                        .values_mut()
+                        .for_each(|device| device.dock_probe_due = true);
                 }
                 system_was_idle = idle_now;
 
@@ -630,6 +639,7 @@ impl TrayApp {
                         last_read: device.last_read,
                         wants_charge_probe: device.wants_charge_probe(),
                         poll_due,
+                        dock_probe_due: device.dock_probe_due,
                         charge_probe_due,
                         just_connected: connected_devices.contains(&id),
                         wake_retry_due: device.retry.due(now, input.last_input),
@@ -639,6 +649,10 @@ impl TrayApp {
                     let Some(decision) = view.next_read(now) else {
                         continue;
                     };
+                    // The dock probe is one-shot: every read kind teaches the
+                    // charging state, so clear it before executing.
+                    let dock_probe = device.dock_probe_due;
+                    device.dock_probe_due = false;
                     let mut link_answered = false;
                     let link_down = match decision.kind {
                         ReadKind::Link => {
@@ -653,6 +667,18 @@ impl TrayApp {
                             // One-command charging check, no full read.
                             let raw = manager.probe_charging(id);
                             device.last_read = Some(now);
+                            if dock_probe && raw.is_none() {
+                                // The cheap check could not answer. Fall back
+                                // to one full read on the next tick so a mouse
+                                // that was just docked is still noticed; a
+                                // sleeping off-dock mouse simply goes stale and
+                                // recovers through the usual wake path.
+                                debug!(
+                                    "{}: dock probe failed, scheduling a full read",
+                                    device.name
+                                );
+                                force_refresh = true;
+                            }
                             if device.apply_charging_reading(raw) {
                                 info!(
                                     "{}: charging state {} (fast probe)",

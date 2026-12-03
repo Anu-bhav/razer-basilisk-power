@@ -63,7 +63,7 @@ DLLs.
 | `basilisk-power-cli.exe` | Battery + LED command line tool | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/basilisk-power-cli.exe) |
 | `led-picker.exe` | Mouse + dock colour picker | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/led-picker.exe) |
 
-Also attached: `BasiliskPower-1.0.7-win64.zip` with all three executables and the
+Also attached: `BasiliskPower-1.0.8-win64.zip` with all three executables and the
 Rainmeter skin, plus `SHA256SUMS.txt` for verification:
 
 ```powershell
@@ -196,6 +196,11 @@ tray menu or run `basilisk-power.exe --install-autostart` once.
   The scheduler now blocks all HID reads for 5 s after input returns, then
   refreshes normally. The number updates a few seconds later; the cursor does
   not hitch. A newly appeared device is still read immediately.
+- **An input pause probes with one charging command, not a full read.** The 8 s
+  dock-drop check is a `ChargeProbe` (one RF command). A full battery read
+  follows only when a poll is due, charging actually started, or the cheap probe
+  failed. A short pause therefore cannot leave a two-command read in flight when
+  you start moving again.
 - **Adaptive polling.** 2 min ≤ 2 %, 5 min ≤ 6 %, 10 min ≤ 14 %, 30 min ≤ 29 %,
   1 h ≤ 49 %, 2 h ≤ 79 %, 4 h when full, 1–2 min while charging. Going idle
   (docking) triggers a read; returning from idle triggers one after the 5 s
@@ -213,7 +218,7 @@ tray menu or run `basilisk-power.exe --install-autostart` once.
 - **Menu controls.** Status line, *Refresh now*, *Reconnect devices* (closes
   every HID handle and rescans after a replug or re-pair), *Notifications*
   on/off, *Open log*, *Start with Windows*, *Export diagnostics…*, and a
-  disabled `v1.0.7 (hash)` build line.
+  disabled `v1.0.8 (hash)` build line.
 - **Single instance.** A named mutex is taken *before* the log is opened, so a
   second launch exits quietly without truncating the first instance's log.
 - **Managed autostart.** One `HKCU` Run value (`Basilisk Power`), no shortcut,
@@ -501,8 +506,8 @@ rollback, and `maintenance.rs` never age-deletes it.
 ## Verifying a change
 
 [`verify.ps1`](verify.ps1) is the regression gate. It builds both workspaces,
-checks `cargo fmt` and clippy in each, runs all **90 tests** (11 in the root
-workspace, 79 in the tray; the tray's tests are cross-compiled and executed
+checks `cargo fmt` and clippy in each, runs all **95 tests** (11 in the root
+workspace, 84 in the tray; the tray's tests are cross-compiled and executed
 natively on Windows), deploys, then checks:
 
 | Check | What it proves |
@@ -528,7 +533,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "$stage\verify.ps1"
 invariants behind these checks live in [`REGRESSIONS.md`](REGRESSIONS.md).
 
 Every executable carries the checked-out commit: `--version`, the tray menu and
-the startup log all report `1.0.7 (hash)`. Rebuild and redeploy after a commit
+the startup log all report `1.0.8 (hash)`. Rebuild and redeploy after a commit
 if you rely on that stamp.
 
 ## 2026-11 hardening pass
