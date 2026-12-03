@@ -79,6 +79,46 @@ comparison; it breaks across midnight and time zones.
 - The mouse's own receiver and the dock relay behave differently: when the
   mouse is docked, colour writes go through the dock (`0x00A4`).
 
+## The mouse lags for a few seconds after a short break
+
+Symptom: after two or three minutes without moving the mouse, the first movement
+is sluggish or the cursor freezes briefly, then recovers. Battery and charging
+work normally afterwards.
+
+Cause: the mouse's **own firmware power-save timeout**, not a tray read. The
+factory value is **120 s**, so the mouse is already asleep at the two-minute
+mark and the first movement has to wake the RF link. The tray now fixes the
+controllable parts:
+
+- After its first good battery read it asks the mouse for the timeout through
+  the dock relay and raises it to the firmware maximum, **900 s (15 min)**, so
+  an ordinary break no longer puts the mouse to sleep. This is re-applied once
+  per tray run (for example after the mouse is power-cycled). Inspect or
+  override it with:
+
+  ```powershell
+  basilisk-power-cli.exe --idle-time        # current value, in seconds
+  basilisk-power-cli.exe --idle-time 900    # sleep only after 15 min
+  ```
+
+- After input returns from idle, the scheduler waits **5 s** before any HID read.
+  A battery command in the same instant as the first movement competes with the
+  mouse's wake-up input reports; the number may update a few seconds later, but
+  the cursor comes first.
+- A successful dock heartbeat is no longer counted as a failed RF read, so a
+  normal wake no longer triggers a needless HID reset.
+
+If the mouse still lags after a break **longer than 15 minutes**, that is the
+mouse waking from its deepest sleep: 900 s is the firmware maximum, and no
+software command can make that instant faster. Updating the mouse with Razer's
+official firmware updater has been reported to fix the 10-15 s wake on this
+model:
+
+<https://mysupport.razer.com/app/answers/detail/a_id/4166>
+
+The updater needs Windows, the mouse connected by cable, and a reboot; it is
+not required for the 2-3 minute case above.
+
 ## The mouse does not come back after going idle / sleeping
 
 Symptom: after a long idle period (or after the mouse slept), using the mouse
@@ -112,9 +152,15 @@ Two independent faults were addressed:
      120 ms without touching the RF relay;
    - retries that heartbeat on a timer (5 s active, 15 s idle) regardless of
      new input, and reads the battery the moment the link returns;
+   - treats an answered heartbeat as a healthy handle (whether it says up or
+     down) — only an unanswered heartbeat or a failed RF read counts toward the
+     reset threshold, so a normal wake no longer forces a HID reset;
    - bounds RF commands to 3 tries × 150 ms (well under half a second) and
      re-enumerates every 5 s, so a read never monopolises the dock's single RF
      relay long enough to stutter the mouse;
+   - coalesces **every** read trigger (poll, hover, manual, charge probe, link
+     probe) to at most one read per device per 5 s — the number may update a
+     little later, but the mouse must never hitch;
    - resets and reopens the HID handles after 3 consecutive failed reads while
      the link is up, at most once a minute.
 
@@ -145,8 +191,9 @@ delayed and the cursor stutters. v1.0.4 shipped that long budget and also ran a
 heartbeat before every read; both made the contention worse.
 
 The tray now keeps each read well under half a second (3 tries × 150 ms),
-re-enumerates every 5 s, and only sends the heartbeat when the reading is stale
-or before the first read. If the stutter persists, check that no other tool
+re-enumerates every 5 s, only sends the heartbeat when the reading is stale
+or before the first read, and coalesces every read trigger to at most one read
+per device per 5 s. If the stutter persists, check that no other tool
 (Synapse, OpenRGB, the LED picker mid-drag) is holding the dock's HID handle:
 only one process should talk to the relay at a time.
 
@@ -191,8 +238,4 @@ only one process should talk to the relay at a time.
 1. Exit the tray (menu → **Exit**) and stop Rainmeter's BasiliskPower skin.
 2. Keep `led-colors.txt` if you want your colours; back up
    `battery-history.csv` if you want the history.
-3. Run `deploy.ps1 -Start`; it replaces both exes and the skin, and removes a
-   stale `status.json`.
-4. If the widget stays blank, start Rainmeter manually and refresh the skin.
-5. Re-run `verify.ps1` to confirm the feed, widget states, autostart and LED
-   read-back all work.
+3

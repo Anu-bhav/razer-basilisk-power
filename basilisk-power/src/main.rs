@@ -8,6 +8,7 @@
 //!   basilisk-power-cli --probe          try interface / transaction-id combos per PID
 //!   basilisk-power-cli --list           enumerate Razer (VID 0x1532) HID entries
 //!   basilisk-power-cli --link           query the Mouse Dock Pro RF link heartbeat
+//!   basilisk-power-cli --idle-time [S]  read or set the mouse power-save timeout
 //!   basilisk-power-cli --set-color ...  set static LED colour(s)
 //!   basilisk-power-cli --get-color      read back the stored static colour(s)
 //!   basilisk-power-cli --debug          verbose HID logging
@@ -37,6 +38,7 @@ enum Mode {
     Probe,
     List,
     Link,
+    IdleTime(Option<u16>),
     SetColor,
     GetColor,
     WatchLed,
@@ -207,6 +209,57 @@ fn link() {
             ),
         },
         Err(e) => println!("open failed: {e}"),
+    }
+}
+
+/// Read or set the mouse's firmware power-save timeout.
+///
+/// The factory default is 120 s: after two minutes without movement the
+/// mouse sleeps, and the first movement then waits for it to wake. The
+/// firmware accepts 60-900 s. The tray applies the 900 s maximum once per
+/// run; this mode is the manual override.
+fn idle_time(set: Option<u16>) {
+    use razer_battery::protocol::{IDLE_TIME_MAX_SECS, IDLE_TIME_MIN_SECS};
+
+    let mut answered = false;
+    for dev in common::candidates() {
+        let started = Instant::now();
+        let Ok(session) = BatterySession::new(&dev) else {
+            continue;
+        };
+        answered = true;
+        match session.idle_time() {
+            Ok(current) => {
+                println!(
+                    "{} [{:#06x}]: power-save timeout {} s ({} ms)",
+                    dev.name,
+                    dev.pid,
+                    current,
+                    started.elapsed().as_millis()
+                );
+                if let Some(seconds) = set {
+                    let target = seconds.clamp(IDLE_TIME_MIN_SECS, IDLE_TIME_MAX_SECS);
+                    match session.set_idle_time(target) {
+                        Ok(()) => match session.idle_time() {
+                            Ok(readback) => {
+                                println!("  set to {target} s (read back {readback} s)");
+                            }
+                            Err(e) => println!("  set to {target} s (read-back failed: {e})"),
+                        },
+                        Err(e) => eprintln!("  set failed: {e}"),
+                    }
+                }
+                return;
+            }
+            Err(e) => println!(
+                "{} [{:#06x}]: idle-time read failed: {e}",
+                dev.name, dev.pid
+            ),
+        }
+    }
+    if !answered {
+        eprintln!("no Razer device answered; wake the mouse and retry");
+        std::process::exit(2);
     }
 }
 
@@ -391,6 +444,7 @@ fn help() {
          \x20 --probe        try interface/transaction-id combos per connected PID\n\
          \x20 --list         enumerate Razer HID entries (VID 0x1532)\n\
          \x20 --link         query the Mouse Dock Pro RF link heartbeat\n\
+         \x20 --idle-time [S]  read the power-save timeout; with S, set it (60-900 s)\n\
          \x20 --set-color RRGGBB     static LED colour for both targets\n\
          \x20 --mouse-color RRGGBB   static LED colour for the mouse only\n\
          \x20 --dock-color RRGGBB    static LED colour for the dock only\n\
@@ -437,6 +491,15 @@ fn main() {
             "--probe" => mode = Mode::Probe,
             "--list" => mode = Mode::List,
             "--link" => mode = Mode::Link,
+            "--idle-time" => {
+                // The value is optional: only consume the next argument when
+                // it is a number, not another flag.
+                let seconds = it.peek().and_then(|v| v.parse::<u16>().ok());
+                if seconds.is_some() {
+                    it.next();
+                }
+                mode = Mode::IdleTime(seconds);
+            }
             "--set-color" => match it.next().as_deref().and_then(lighting::parse_hex_color) {
                 Some(rgb) => {
                     color = Some(rgb);
@@ -523,6 +586,7 @@ fn main() {
         Mode::Probe => probe(),
         Mode::List => list(),
         Mode::Link => link(),
+        Mode::IdleTime(seconds) => idle_time(seconds),
         Mode::GetColor => print_colors(&target),
         Mode::WatchLed => watch_led(),
         Mode::History(window) => {

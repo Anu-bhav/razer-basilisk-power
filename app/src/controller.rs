@@ -121,6 +121,24 @@ fn link_state_from_report(response: &RazerReport) -> Option<bool> {
     (response.data_size >= 2).then(|| response.arguments[1] == 1)
 }
 
+/// Power-save idle-time request (command class 0x07, id 0x03).
+///
+/// The firmware accepts 60-900 seconds and stores the value big-endian in the
+/// first two argument bytes, matching OpenRazer's
+/// `razer_chroma_misc_set_idle_time`.
+fn idle_time_request(seconds: u16, transaction_id: u8) -> RazerReport {
+    let seconds = seconds.clamp(60, 900);
+    let mut request = RazerReport::new();
+    request.status = RazerReport::STATUS_NEW_COMMAND;
+    request.transaction_id = transaction_id;
+    request.data_size = 0x02;
+    request.command_class = 0x07;
+    request.command_id = 0x03;
+    request.arguments[0] = (seconds >> 8) as u8;
+    request.arguments[1] = (seconds & 0xFF) as u8;
+    request
+}
+
 #[derive(Debug)]
 pub struct DeviceController {
     pub handle: HidDevice,
@@ -168,6 +186,34 @@ impl DeviceController {
         let response = self.send_payload(request)?;
         let charging_status = response.arguments[1] != 0;
         Ok(charging_status)
+    }
+
+    /// Read the mouse's power-save idle timeout, in seconds.
+    ///
+    /// This is the firmware setting that decides when the wireless mouse
+    /// enters power save. OpenRazer documents the range as 60-900 s and the
+    /// factory default is 120 s, which is exactly the "stops responding after
+    /// 2-3 minutes" symptom. The command travels through the dock relay like a
+    /// battery read, so the caller must respect the same relay floor.
+    pub fn get_idle_time(&self) -> Result<u16, Box<dyn std::error::Error>> {
+        let request = self.create_command(0x07, 0x83, 0x02);
+        let response = self.send_payload(request)?;
+        Ok(u16::from_be_bytes([
+            response.arguments[0],
+            response.arguments[1],
+        ]))
+    }
+
+    /// Set the mouse's power-save idle timeout, in seconds.
+    ///
+    /// The firmware accepts 60-900 s; values outside that range are clamped the
+    /// same way OpenRazer clamps them. A longer timeout means the mouse takes
+    /// longer to fall asleep, so the first movement after a short break does
+    /// not have to wake it.
+    pub fn set_idle_time(&self, seconds: u16) -> Result<(), Box<dyn std::error::Error>> {
+        let request = idle_time_request(seconds, self.transaction_id);
+        self.send_payload(request)?;
+        Ok(())
     }
 
     /// Single-attempt charging read for the fast undock probe.
@@ -324,5 +370,23 @@ mod tests {
         let mut report = RazerReport::new();
         report.data_size = 1;
         assert_eq!(link_state_from_report(&report), None);
+    }
+
+    #[test]
+    fn idle_time_request_is_big_endian_and_clamped() {
+        let request = idle_time_request(900, 0x1F);
+        assert_eq!(request.transaction_id, 0x1F);
+        assert_eq!(request.command_class, 0x07);
+        assert_eq!(request.command_id, 0x03);
+        assert_eq!(request.data_size, 0x02);
+        assert_eq!(request.arguments[0], 0x03);
+        assert_eq!(request.arguments[1], 0x84);
+
+        // Below the firmware minimum.
+        let low = idle_time_request(5, 0x1F);
+        assert_eq!((low.arguments[0], low.arguments[1]), (0x00, 0x3C));
+        // Above the firmware maximum.
+        let high = idle_time_request(10_000, 0x1F);
+        assert_eq!((high.arguments[0], high.arguments[1]), (0x03, 0x84));
     }
 }

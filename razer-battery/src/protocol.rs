@@ -45,6 +45,16 @@ pub const CMD_GET_BATTERY: u8 = 0x80;
 /// Get charging status (response arg[1] = 0 or 1).
 pub const CMD_IS_CHARGING: u8 = 0x84;
 
+/// Get the device power-save idle timeout (response arg[0..1] = seconds, BE).
+pub const CMD_GET_IDLE_TIME: u8 = 0x83;
+
+/// Set the device power-save idle timeout (request arg[0..1] = seconds, BE).
+pub const CMD_SET_IDLE_TIME: u8 = 0x03;
+
+/// Firmware's accepted idle-time range, matching OpenRazer's clamp.
+pub const IDLE_TIME_MIN_SECS: u16 = 60;
+pub const IDLE_TIME_MAX_SECS: u16 = 900;
+
 /// Response status: command succeeded.
 const STATUS_OK: u8 = 0x02;
 
@@ -259,6 +269,35 @@ pub fn get_charging_status(hid: &hidapi::HidDevice, tid: u8) -> Result<bool> {
     Ok(resp[9] != 0)
 }
 
+/// Build a "set idle timeout" report. The firmware stores the timeout
+/// big-endian in the first two argument bytes and clamps it to 60-900 s.
+fn build_idle_time_report(transaction_id: u8, seconds: u16) -> [u8; REPORT_LEN] {
+    let seconds = seconds.clamp(IDLE_TIME_MIN_SECS, IDLE_TIME_MAX_SECS);
+    let mut report = build_report(transaction_id, CMD_CLASS_POWER, CMD_SET_IDLE_TIME, 0x02);
+    report[8] = (seconds >> 8) as u8;
+    report[9] = (seconds & 0xFF) as u8;
+    report[88] = compute_crc(&report);
+    report
+}
+
+/// Read the device's power-save idle timeout, in seconds.
+///
+/// This is the firmware setting that decides when a wireless mouse enters
+/// power save. OpenRazer documents the range as 60-900 s and the factory
+/// default on the Basilisk V3 Pro is 120 s.
+pub fn get_idle_time(hid: &hidapi::HidDevice, tid: u8) -> Result<u16> {
+    let report = build_report(tid, CMD_CLASS_POWER, CMD_GET_IDLE_TIME, 0x02);
+    let resp = send_command(hid, &report)?;
+    Ok(u16::from_be_bytes([resp[8], resp[9]]))
+}
+
+/// Set the device's power-save idle timeout, in seconds (clamped to 60-900).
+pub fn set_idle_time(hid: &hidapi::HidDevice, tid: u8, seconds: u16) -> Result<()> {
+    let report = build_idle_time_report(tid, seconds);
+    send_command(hid, &report)?;
+    Ok(())
+}
+
 /// Query the Mouse Dock Pro's RF link heartbeat.
 ///
 /// This is a dock-firmware round-trip (`00:bf`, transaction `0x3F`) that does
@@ -302,5 +341,22 @@ mod tests {
         assert_eq!(((255u16 * 100) / 255).min(100) as u8, 100);
         assert_eq!(((128u16 * 100) / 255).min(100) as u8, 50);
         assert_eq!(((0u16 * 100) / 255).min(100) as u8, 0);
+    }
+
+    #[test]
+    fn idle_time_report_is_big_endian_and_clamped() {
+        let r = build_idle_time_report(0x1f, 900);
+        assert_eq!(r[1], 0x1f);
+        assert_eq!(r[5], 0x02);
+        assert_eq!(r[6], CMD_CLASS_POWER);
+        assert_eq!(r[7], CMD_SET_IDLE_TIME);
+        assert_eq!((r[8], r[9]), (0x03, 0x84));
+        assert_eq!(r[88], compute_crc(&r));
+
+        // Below and above the firmware's accepted range.
+        let low = build_idle_time_report(0x1f, 1);
+        assert_eq!((low[8], low[9]), (0x00, 60));
+        let high = build_idle_time_report(0x1f, 60_000);
+        assert_eq!((high[8], high[9]), (0x03, 0x84));
     }
 }

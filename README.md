@@ -7,7 +7,7 @@
 
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)
-![tests](https://img.shields.io/badge/tests-82%20passing-44D62C)
+![tests](https://img.shields.io/badge/tests-90%20passing-44D62C)
 ![sources](https://img.shields.io/badge/sources-wired%20%7C%20dongle%20%7C%20dock-44D62C)
 ![license](https://img.shields.io/badge/license-MIT-44D62C)
 [![release](https://img.shields.io/github/v/release/Anu-bhav/razer-basilisk-power?color=44D62C&label=release)](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest)
@@ -63,7 +63,7 @@ DLLs.
 | `basilisk-power-cli.exe` | Battery + LED command line tool | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/basilisk-power-cli.exe) |
 | `led-picker.exe` | Mouse + dock colour picker | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/led-picker.exe) |
 
-Also attached: `BasiliskPower-1.0.6-win64.zip` with all three executables and the
+Also attached: `BasiliskPower-1.0.7-win64.zip` with all three executables and the
 Rainmeter skin, plus `SHA256SUMS.txt` for verification:
 
 ```powershell
@@ -183,9 +183,24 @@ tray menu or run `basilisk-power.exe --install-autostart` once.
 - **Echo-mismatch retries.** The dock often answers with a stale report before
   the mouse's response arrives; reads are retried (like the OpenRazer driver)
   instead of failing.
+- **Firmware power-save timeout raised once per run.** The Basilisk V3 Pro
+  ships with a 120 s idle timeout: after two minutes without movement the mouse
+  sleeps, and the first movement then waits 10–15 s for it to wake. That was the
+  “mouse lags after a short break” report. The tray reads the setting through
+  the dock relay after its first good battery read and raises it to the
+  firmware maximum, **900 s (15 min)**, so ordinary breaks never put the mouse
+  to sleep. Read or override it manually with
+  `basilisk-power-cli --idle-time` (set: `--idle-time 900`).
+- **A short quiet period after returning from idle.** A read issued in the same
+  instant as the first movement competes with the mouse's wake-up input reports.
+  The scheduler now blocks all HID reads for 5 s after input returns, then
+  refreshes normally. The number updates a few seconds later; the cursor does
+  not hitch. A newly appeared device is still read immediately.
 - **Adaptive polling.** 2 min ≤ 2 %, 5 min ≤ 6 %, 10 min ≤ 14 %, 30 min ≤ 29 %,
-  1 h ≤ 49 %, 2 h ≤ 79 %, 4 h when full, 1–2 min while charging. Input going
-  idle (docking) or returning (picking the mouse up) triggers an immediate read.
+  1 h ≤ 49 %, 2 h ≤ 79 %, 4 h when full, 1–2 min while charging. Going idle
+  (docking) triggers a read; returning from idle triggers one after the 5 s
+  settle. An idle mouse **off** the dock is polled every 5 min instead of every
+  minute, cutting background RF reads while the user is away.
 - **Hover to refresh.** Hovering the tray icon requests a fresh read, throttled
   to one per 10 s, so the tooltip is current.
 - **Time-to-full and time-left estimates.** While charging, the tooltip and
@@ -198,7 +213,7 @@ tray menu or run `basilisk-power.exe --install-autostart` once.
 - **Menu controls.** Status line, *Refresh now*, *Reconnect devices* (closes
   every HID handle and rescans after a replug or re-pair), *Notifications*
   on/off, *Open log*, *Start with Windows*, *Export diagnostics…*, and a
-  disabled `v1.0.6 (hash)` build line.
+  disabled `v1.0.7 (hash)` build line.
 - **Single instance.** A named mutex is taken *before* the log is opened, so a
   second launch exits quietly without truncating the first instance's log.
 - **Managed autostart.** One `HKCU` Run value (`Basilisk Power`), no shortcut,
@@ -350,6 +365,7 @@ local paths.
 | `--probe` | Try interface/transaction-id combos per connected PID |
 | `--list` | Enumerate Razer HID entries (VID `0x1532`) |
 | `--link` | Query the Mouse Dock Pro RF-link heartbeat (`UP` / `DOWN`) |
+| `--idle-time [S]` | Read the firmware power-save timeout; with `S`, set it (clamped to 60–900 s) |
 | `--set-color RRGGBB` | Static LED colour for both targets |
 | `--mouse-color RRGGBB` | Static LED colour for the mouse only |
 | `--dock-color RRGGBB` | Static LED colour for the dock only |
@@ -367,6 +383,8 @@ Examples:
 ```sh
 basilisk-power-cli --mouse-color 00CCFF --dock-color FF2BFF --brightness 100
 basilisk-power-cli --get-color
+basilisk-power-cli --idle-time          # read the current power-save timeout
+basilisk-power-cli --idle-time 900      # sleep only after 15 min without input
 basilisk-power-cli --history 7d
 ```
 
@@ -483,8 +501,8 @@ rollback, and `maintenance.rs` never age-deletes it.
 ## Verifying a change
 
 [`verify.ps1`](verify.ps1) is the regression gate. It builds both workspaces,
-checks `cargo fmt` and clippy in each, runs all **82 tests** (10 in the root
-workspace, 72 in the tray; the tray's tests are cross-compiled and executed
+checks `cargo fmt` and clippy in each, runs all **90 tests** (11 in the root
+workspace, 79 in the tray; the tray's tests are cross-compiled and executed
 natively on Windows), deploys, then checks:
 
 | Check | What it proves |
@@ -510,7 +528,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "$stage\verify.ps1"
 invariants behind these checks live in [`REGRESSIONS.md`](REGRESSIONS.md).
 
 Every executable carries the checked-out commit: `--version`, the tray menu and
-the startup log all report `1.0.6 (hash)`. Rebuild and redeploy after a commit
+the startup log all report `1.0.7 (hash)`. Rebuild and redeploy after a commit
 if you rely on that stamp.
 
 ## 2026-11 hardening pass

@@ -240,6 +240,20 @@ impl BatterySession {
     pub fn link_state(&self) -> error::Result<bool> {
         protocol::get_dock_link_state(&self.hid)
     }
+
+    /// Read the firmware power-save timeout, in seconds.
+    ///
+    /// The Basilisk V3 Pro ships with 120 s, which is why the first movement
+    /// after a two-minute break waits for the mouse to wake. The firmware
+    /// accepts 60-900 s.
+    pub fn idle_time(&self) -> error::Result<u16> {
+        protocol::get_idle_time(&self.hid, self.dev.transaction_id)
+    }
+
+    /// Set the firmware power-save timeout (clamped to 60-900 s).
+    pub fn set_idle_time(&self, seconds: u16) -> error::Result<()> {
+        protocol::set_idle_time(&self.hid, self.dev.transaction_id, seconds)
+    }
 }
 
 /// Scan all connected devices and return battery info for each.

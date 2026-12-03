@@ -63,6 +63,17 @@ const RESET_COOLDOWN: Duration = Duration::from_secs(60);
 /// wedged. At the 5 s active probe interval this is about two minutes; a
 /// genuinely sleeping mouse simply wakes to "RF link restored" and clears it.
 const LINK_DOWN_WARN_PROBES: u8 = 24;
+/// Power-save timeout applied to the mouse firmware once per run.
+///
+/// This is the real cure for the "first movement after a short break lags"
+/// report: the factory timeout is 120 s, so the mouse is already asleep at
+/// the 2-3 minute mark. The firmware accepts 60-900 s; use the maximum so a
+/// normal break never puts the mouse to sleep. It still sleeps after 15
+/// minutes, so battery life is not sacrificed indefinitely.
+const KEEP_AWAKE_IDLE_SECS: u16 = 900;
+/// Device PIDs that carry this firmware setting (dock relay and the
+/// standalone HyperSpeed receiver; wired `0x00AA` does not need it).
+const IDLE_TIME_PIDS: [u32; 2] = [0x00A4, 0x00AB];
 /// Window of level samples used for the time-to-full estimate.
 const CHARGE_HISTORY_WINDOW: Duration = Duration::from_secs(45 * 60);
 
@@ -90,9 +101,11 @@ const TYPICAL_CHARGE_RATE: f64 = 1.0;
 
 /// Adaptive battery poll interval: check often when the battery is low or
 /// charging, rarely when it is healthy — a full battery doesn't need
-/// watching every 5 minutes. While the user is idle the mouse is likely
-/// sitting on the dock, so poll every minute: that is how fast a dock drop
-/// has to be noticed for the tray and the widget to feel instant.
+/// watching every 5 minutes. While the user is idle and the mouse is on the
+/// dock (charging) keep the one-minute cadence: that is how fast a dock drop
+/// and the charging ETA are noticed. An idle mouse that is *off* the dock has
+/// nothing time-critical to report, so a full RF read every five minutes is
+/// plenty; returning input refreshes it within a few seconds anyway.
 fn adaptive_wait(level: Option<i32>, charging: bool, system_idle: bool) -> Duration {
     const MIN_1: Duration = Duration::from_secs(60);
     const MIN_2: Duration = Duration::from_secs(2 * 60);
@@ -110,8 +123,9 @@ fn adaptive_wait(level: Option<i32>, charging: bool, system_idle: bool) -> Durat
         // While charging the level climbs — keep an eye on it.
         Some(_) if charging && system_idle => MIN_1,
         Some(_) if charging => MIN_2,
-        // Resting (mouse parked, user away): watch for the dock drop.
-        Some(_) if system_idle => MIN_1,
+        // Resting off the dock: nothing changes fast enough to justify a
+        // full RF read every minute. Charging+idle kept MIN_1 above.
+        Some(_) if system_idle => MIN_5,
         Some(l) if l <= 2 => MIN_2,
         Some(l) if l <= 6 => MIN_5,
         Some(l) if l <= 14 => MIN_10,
@@ -178,6 +192,8 @@ pub struct MemoryDevice {
     /// When this device was last read over HID. All read triggers are gated on
     /// `MIN_READ_INTERVAL` so the dock's RF relay is never monopolised.
     last_read: Option<Instant>,
+    /// The firmware power-save timeout has been checked this run.
+    idle_time_checked: bool,
     pub is_charging: bool,
     full_notified: bool,
     reminder: Reminder,
@@ -220,6 +236,7 @@ impl MemoryDevice {
             link_down_warned: false,
             last_reset: None,
             last_read: None,
+            idle_time_checked: false,
             is_charging: false,
             full_notified: false,
             reminder: Reminder::default(),
@@ -493,6 +510,11 @@ impl TrayApp {
             let mut next_battery_poll = Instant::now();
             let mut next_charge_probe = Instant::now();
             let mut force_refresh = false;
+            // After the user returns from idle, give the mouse time to finish
+            // waking before any read touches the dock. Reading in the same
+            // instant as the wake-up input reports is what makes the cursor
+            // feel sticky after a break.
+            let mut wake_settle_until: Option<Instant> = None;
             let mut last_light_theme = system::taskbar_is_light();
             let mut system_was_idle = false;
             // The dock re-asserts its charging LED state whenever the mouse is
@@ -572,10 +594,14 @@ impl TrayApp {
                 if input.returned {
                     trace!("User input after idle, retrying sleeping devices");
                     guard.values_mut().for_each(|d| d.retry.reset_backoff());
-                    // Picking the mouse up (or plugging the cable) must show
-                    // in the tray and the widget right away.
-                    force_refresh = true;
+                    // Do not read in the same instant as the first movement:
+                    // the mouse is still waking, and a battery/charge read
+                    // now competes with its input reports. Refresh once the
+                    // quiet period has elapsed instead.
+                    wake_settle_until = Some(now + scheduler::WAKE_SETTLE);
+                    next_battery_poll = now + scheduler::WAKE_SETTLE;
                 }
+                let input_settled = wake_settle_until.is_none_or(|until| now >= until);
                 // The moment input stops, the mouse was likely just docked —
                 // probe now instead of waiting out the next scheduled poll.
                 if idle_now && !system_was_idle {
@@ -599,6 +625,7 @@ impl TrayApp {
                         battery_level: device.battery_level,
                         stale: device.stale,
                         is_dock: device.is_dock,
+                        link_state: device.link_state,
                         link_checked: device.link_checked,
                         last_read: device.last_read,
                         wants_charge_probe: device.wants_charge_probe(),
@@ -607,17 +634,20 @@ impl TrayApp {
                         just_connected: connected_devices.contains(&id),
                         wake_retry_due: device.retry.due(now, input.last_input),
                         idle: idle_now,
+                        input_settled,
                     };
                     let Some(decision) = view.next_read(now) else {
                         continue;
                     };
+                    let mut link_answered = false;
                     let link_down = match decision.kind {
                         ReadKind::Link => {
                             // Heartbeat only: ask the dock, update link state,
                             // and do not touch the RF relay.
-                            let down = read_link(&mut manager, id, device, now);
+                            let probe = read_link(&mut manager, id, device, now);
+                            link_answered = probe.is_some();
                             device.last_read = Some(now);
-                            down
+                            probe == Some(false)
                         }
                         ReadKind::ChargeProbe => {
                             // One-command charging check, no full read.
@@ -646,13 +676,32 @@ impl TrayApp {
                         }
                     };
                     if matches!(decision.kind, ReadKind::Link | ReadKind::Full) {
-                        if link_down {
-                            // The dock answered its heartbeat; a down RF link
-                            // is not an HID failure. Clear the streak so a
-                            // real failure after the mouse wakes starts fresh.
-                            device.retry.clear_failures();
-                        } else {
-                            device.retry.record(now, !device.stale);
+                        match decision.kind {
+                            // An answered heartbeat is never an RF read
+                            // failure: both "link down" (mouse asleep) and
+                            // "link up" (ready for the full read) mean the
+                            // handle is healthy. Counting a successful probe
+                            // as a failure used to force a needless HID reset
+                            // at every wake. A heartbeat that did not answer
+                            // is a real handle failure and must count.
+                            ReadKind::Link => {
+                                if link_answered {
+                                    device.retry.clear_failures();
+                                } else {
+                                    device.retry.record(now, false);
+                                }
+                            }
+                            ReadKind::Full => {
+                                if link_down {
+                                    // The dock answered: a down RF link is not
+                                    // an HID failure. A later real failure must
+                                    // start a fresh streak.
+                                    device.retry.clear_failures();
+                                } else {
+                                    device.retry.record(now, !device.stale);
+                                }
+                            }
+                            ReadKind::ChargeProbe => {}
                         }
                         check_full(device, &notify, &notifications_enabled);
                         ui_changed = true;
@@ -685,7 +734,11 @@ impl TrayApp {
                     }
                 }
 
-                if poll_due {
+                // Do not consume a due poll while the wake quiet period is
+                // blocking every read: that would push the next battery read
+                // out by a full adaptive interval (up to four hours). Leave it
+                // due so it runs on the first tick after the settle.
+                if poll_due && input_settled {
                     force_refresh = false;
                     // Poll as often as the most demanding device needs: a low
                     // or charging device tightens the interval, a healthy full
@@ -1122,14 +1175,16 @@ fn zero_is_link_blip(simulated: bool) -> bool {
 /// Heartbeat-only read: ask the dock whether its RF link is up and update the
 /// device's link state, without touching the RF relay.
 ///
-/// Returns `true` when the link is down (a healthy dock with a sleeping mouse,
-/// not an HID failure).
+/// Returns `Some(true)` when the link is up, `Some(false)` when it is down (a
+/// healthy dock with a sleeping mouse, not an HID failure), and `None` when
+/// the heartbeat itself did not answer (or this is not a dock). Only an
+/// answered heartbeat proves the HID handle is healthy.
 fn read_link(
     manager: &mut DeviceManager,
     id: u32,
     device: &mut MemoryDevice,
     now: Instant,
-) -> bool {
+) -> Option<bool> {
     match manager.dock_link_state(id) {
         Some(Ok(false)) => {
             device.is_dock = true;
@@ -1149,7 +1204,7 @@ fn read_link(
             device.stale = true;
             // A relayed charging flag is meaningless without the link.
             device.apply_charging_reading(None);
-            true
+            Some(false)
         }
         Some(Ok(true)) => {
             device.is_dock = true;
@@ -1160,19 +1215,62 @@ fn read_link(
             device.link_checked = Some(now);
             device.link_down_probes = 0;
             device.link_down_warned = false;
-            false
+            Some(true)
         }
         Some(Err(e)) => {
             device.is_dock = true;
             debug!("{}: dock link heartbeat failed: {e}", device.name);
             device.link_state = None;
             device.link_checked = Some(now);
-            false
+            None
         }
         None => {
             device.is_dock = false;
-            false
+            None
         }
+    }
+}
+
+/// Raise the mouse's firmware power-save timeout once per run.
+///
+/// The factory value is 120 s; that is exactly why the first movement after
+/// a two-minute break feels frozen. This runs only after a successful full
+/// read, so the mouse is awake and the relay has just answered. Failures are
+/// non-fatal: a device that does not implement the command must not turn a
+/// battery tray into an error. `basilisk-power-cli --idle-time` is the
+/// manual override.
+fn ensure_idle_time(manager: &mut DeviceManager, id: u32, device: &mut MemoryDevice) {
+    if device.idle_time_checked || !IDLE_TIME_PIDS.contains(&id) {
+        return;
+    }
+    let Some(result) = manager.get_idle_time(id) else {
+        return;
+    };
+    // One attempt per run, even if it fails: this is not worth an extra HID
+    // command on every poll.
+    device.idle_time_checked = true;
+    match result {
+        Ok(current) if current >= KEEP_AWAKE_IDLE_SECS => {
+            info!(
+                "{}: power-save timeout {} s (no change needed)",
+                device.name, current
+            );
+        }
+        Ok(current) => match manager.set_idle_time(id, KEEP_AWAKE_IDLE_SECS) {
+            Some(Ok(())) => info!(
+                "{}: power-save timeout {} s -> {} s (fewer sleep wake-ups)",
+                device.name, current, KEEP_AWAKE_IDLE_SECS
+            ),
+            Some(Err(e)) => warn!(
+                "{}: could not raise power-save timeout from {} s: {e}",
+                device.name, current
+            ),
+            None => {}
+        },
+        Err(e) => debug!(
+            "{}: power-save timeout read failed (unsupported?): {e}",
+            device.name
+        ),
     }
 }
 
@@ -1194,7 +1292,7 @@ fn read_battery(
     // dock-paired mouse, so it must not run on every routine poll.
     if simulated.is_none()
         && (device.stale || device.link_state.is_none())
-        && read_link(manager, id, device, now)
+        && read_link(manager, id, device, now) == Some(false)
     {
         // The heartbeat was answered: this is not an RF read failure.
         return true;
@@ -1370,6 +1468,12 @@ fn read_battery(
 
         device.eta_empty_min = estimate_discharge(&device.discharge_history, level)
             .or_else(|| fallback_discharge_eta(level));
+    }
+
+    // The device just answered a full read: a safe moment to make the
+    // firmware sleep later, so the next short break does not cost a wake-up.
+    if simulated.is_none() && !device.stale && level.is_some_and(|l| l > 0) {
+        ensure_idle_time(manager, id, device);
     }
 
     false
@@ -1581,6 +1685,23 @@ mod tests {
 
         assert!(device.apply_charging_reading(None));
         assert!(!device.wants_charge_probe());
+    }
+
+    #[test]
+    fn idle_off_dock_reads_less_often_than_idle_charging() {
+        // Off the dock at 94% with the user away: a full RF read every five
+        // minutes is enough; returning input refreshes it after the settle.
+        assert_eq!(
+            adaptive_wait(Some(94), false, true),
+            Duration::from_secs(5 * 60)
+        );
+        // Charging while idle still refreshes the ETA every minute.
+        assert_eq!(adaptive_wait(Some(94), true, true), Duration::from_secs(60));
+        // Active use keeps the healthy-battery cadence.
+        assert_eq!(
+            adaptive_wait(Some(94), false, false),
+            Duration::from_secs(4 * 60 * 60)
+        );
     }
 
     #[test]

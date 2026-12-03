@@ -43,6 +43,14 @@ pub const LINK_PROBE_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 /// Charging-only probe cadence while docked.
 pub const CHARGE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Quiet period after the user returns from idle before any read is allowed.
+///
+/// The mouse wakes on the first movement; a battery read issued in that same
+/// instant competes with the wake-up input reports and makes the cursor feel
+/// sticky. Waiting one worker tick lets the device finish waking. The battery
+/// number may update a few seconds later; the cursor must not.
+pub const WAKE_SETTLE: Duration = Duration::from_secs(5);
+
 /// The cheapest read that would teach us something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadKind {
@@ -67,6 +75,10 @@ pub struct DeviceView {
     pub stale: bool,
     /// This device is the Mouse Dock Pro (has a link heartbeat).
     pub is_dock: bool,
+    /// Last link heartbeat: `Some(true)` up, `Some(false)` down, `None`
+    /// unknown. A known-up link must not be re-probed before the full read,
+    /// or the 5 s probe interval starves the read forever.
+    pub link_state: Option<bool>,
     /// When the link heartbeat was last checked.
     pub link_checked: Option<Instant>,
     /// When the device was last read over HID.
@@ -84,6 +96,8 @@ pub struct DeviceView {
     pub wake_retry_due: bool,
     /// The user is currently idle.
     pub idle: bool,
+    /// The post-idle quiet period has elapsed; no read may run before it does.
+    pub input_settled: bool,
 }
 
 /// The scheduler's decision for one device: the cheapest read that is due, or
@@ -107,6 +121,13 @@ impl DeviceView {
         if !self.stale || !self.is_dock {
             return false;
         }
+        // A link that is already known up does not need another heartbeat:
+        // the next action must be the full RF read. Without this, each probe
+        // refreshes `link_checked`, the 5 s interval is due again on the next
+        // tick, and the full read is starved forever.
+        if self.link_state == Some(true) {
+            return false;
+        }
         let interval = if self.idle {
             LINK_PROBE_IDLE_INTERVAL
         } else {
@@ -121,11 +142,12 @@ impl DeviceView {
     /// Priority, cheapest and most urgent first:
     ///
     /// 1. **First read** — a new or never-read device must get a full read.
-    /// 2. **Link probe** — a stale dock: check the link (no RF) before any RF
+    /// 2. **Wake quiet period** — no read at all right after the user returns.
+    /// 3. **Link probe** — a stale dock: check the link (no RF) before any RF
     ///    read, so a sleeping mouse costs ~120 ms instead of seconds.
-    /// 3. **Wake retry** — a stale device whose backoff says "try again now".
-    /// 4. **Poll** — the adaptive full-read cadence.
-    /// 5. **Charge probe** — the cheap one-command charging check.
+    /// 4. **Wake retry** — a stale device whose backoff says "try again now".
+    /// 5. **Poll** — the adaptive full-read cadence.
+    /// 6. **Charge probe** — the cheap one-command charging check.
     pub fn next_read(&self, now: Instant) -> Option<Decision> {
         // The relay floor wins over everything: never read early.
         if !self.read_due(now) {
@@ -133,6 +155,9 @@ impl DeviceView {
         }
 
         // 1. A new or never-read device must get a full read immediately.
+        // This is checked before the wake quiet period: a device that has just
+        // appeared has no previous reading to preserve and is not the mouse
+        // returning from sleep.
         if self.just_connected || (self.battery_level.is_none() && !self.stale) {
             return Some(Decision {
                 kind: ReadKind::Full,
@@ -140,7 +165,13 @@ impl DeviceView {
             });
         }
 
-        // 2. A stale dock: check the link first (cheap, no RF).
+        // 2. Let the mouse finish waking before touching the dock at all. The
+        // battery can arrive a few seconds late; the cursor cannot.
+        if !self.input_settled {
+            return None;
+        }
+
+        // 3. A stale dock: check the link first (cheap, no RF).
         if self.link_probe_due(now) {
             return Some(Decision {
                 kind: ReadKind::Link,
@@ -148,7 +179,7 @@ impl DeviceView {
             });
         }
 
-        // 3. A stale device whose wake retry is due.
+        // 4. A stale device whose wake retry is due.
         if self.stale && self.wake_retry_due {
             return Some(Decision {
                 kind: ReadKind::Full,
@@ -156,7 +187,7 @@ impl DeviceView {
             });
         }
 
-        // 4. The adaptive poll is due.
+        // 5. The adaptive poll is due.
         if self.poll_due {
             return Some(Decision {
                 kind: ReadKind::Full,
@@ -164,7 +195,7 @@ impl DeviceView {
             });
         }
 
-        // 5. The cheap charging-only probe.
+        // 6. The cheap charging-only probe.
         if self.charge_probe_due && !self.stale && self.wants_charge_probe {
             return Some(Decision {
                 kind: ReadKind::ChargeProbe,
@@ -190,6 +221,7 @@ mod tests {
             battery_level: Some(80),
             stale: false,
             is_dock: true,
+            link_state: Some(true),
             link_checked: Some(now),
             last_read: Some(now),
             wants_charge_probe: false,
@@ -198,6 +230,7 @@ mod tests {
             just_connected: false,
             wake_retry_due: false,
             idle: false,
+            input_settled: true,
         }
     }
 
@@ -248,6 +281,7 @@ mod tests {
         let now = Instant::now();
         let v = DeviceView {
             stale: true,
+            link_state: None,
             link_checked: Some(now - secs(10)),
             last_read: Some(now - secs(10)),
             ..healthy(now)
@@ -266,6 +300,7 @@ mod tests {
         let now = Instant::now();
         let v = DeviceView {
             stale: true,
+            link_state: None,
             link_checked: Some(now - secs(4)),
             last_read: Some(now - secs(10)),
             idle: false,
@@ -280,6 +315,7 @@ mod tests {
         let now = Instant::now();
         let v = DeviceView {
             stale: true,
+            link_state: None,
             link_checked: Some(now - secs(10)),
             last_read: Some(now - secs(10)),
             idle: true,
@@ -375,6 +411,7 @@ mod tests {
         let now = Instant::now();
         let v = DeviceView {
             stale: true,
+            link_state: None,
             link_checked: Some(now - secs(10)),
             last_read: Some(now - secs(10)),
             poll_due: true,
@@ -396,5 +433,90 @@ mod tests {
         };
         // Not a dock: no link probe, and no other trigger -> None.
         assert_eq!(v.next_read(now), None);
+    }
+
+    #[test]
+    fn known_up_link_does_not_starve_the_full_read() {
+        let now = Instant::now();
+        let v = DeviceView {
+            stale: true,
+            // The heartbeat just said the link is up. A second heartbeat now
+            // would refresh `link_checked` and starve the full read forever.
+            link_state: Some(true),
+            link_checked: Some(now),
+            last_read: Some(now - secs(10)),
+            poll_due: true,
+            ..healthy(now)
+        };
+        assert_eq!(
+            v.next_read(now),
+            Some(Decision {
+                kind: ReadKind::Full,
+                reason: "poll"
+            })
+        );
+    }
+
+    #[test]
+    fn known_down_link_probes_again_after_the_interval() {
+        let now = Instant::now();
+        let v = DeviceView {
+            stale: true,
+            link_state: Some(false),
+            link_checked: Some(now - secs(6)),
+            last_read: Some(now - secs(10)),
+            ..healthy(now)
+        };
+        assert_eq!(v.next_read(now).map(|d| d.kind), Some(ReadKind::Link));
+    }
+
+    #[test]
+    fn wake_settle_blocks_every_read() {
+        let now = Instant::now();
+        let v = DeviceView {
+            stale: true,
+            link_state: None,
+            link_checked: Some(now - secs(60)),
+            last_read: Some(now - secs(60)),
+            poll_due: true,
+            charge_probe_due: true,
+            wants_charge_probe: true,
+            wake_retry_due: true,
+            input_settled: false,
+            ..healthy(now)
+        };
+        // The user just moved the mouse: let it finish waking.
+        assert_eq!(v.next_read(now), None);
+    }
+
+    #[test]
+    fn reads_resume_after_the_wake_settle() {
+        let now = Instant::now();
+        let v = DeviceView {
+            stale: true,
+            link_state: None,
+            link_checked: Some(now - secs(60)),
+            last_read: Some(now - secs(60)),
+            poll_due: true,
+            input_settled: true,
+            ..healthy(now)
+        };
+        // Link is unknown: the cheap heartbeat goes first, then the full read.
+        assert_eq!(v.next_read(now).map(|d| d.kind), Some(ReadKind::Link));
+    }
+
+    #[test]
+    fn input_settle_does_not_delay_the_first_read() {
+        let now = Instant::now();
+        let v = DeviceView {
+            battery_level: None,
+            stale: false,
+            last_read: None,
+            input_settled: false,
+            ..healthy(now)
+        };
+        // A brand-new device must still be read immediately; the settle only
+        // suppresses reads caused by returning from idle.
+        assert_eq!(v.next_read(now).map(|d| d.kind), Some(ReadKind::Full));
     }
 }

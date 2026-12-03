@@ -13,7 +13,8 @@ charging code.
   charging *stops* (and once on startup).
 - **Undocking while charging reaches the feed within about 10 s.** The tray
   probes only the charging flag every 5 s and confirms a change on two
-  consecutive reads; using the mouse still forces an immediate full read.
+  consecutive reads; using the mouse forces a full read within about 5 s of the
+  first input (after the wake quiet period below, never in the same instant).
 - **A single failed charging read is ignored; two consecutive failures clear
   the state.** It must not freeze the previous value, and one busy relay reply
   must not flicker the widget.
@@ -36,7 +37,38 @@ charging code.
   **not** spend seconds on RF retries, and re-checks the heartbeat on a timer
   (5 s active / 15 s idle) until the link returns. This retry is **not** gated
   on fresh user input, so a single failed wake attempt cannot leave the widget
-  blank until the next mouse movement.
+  blank until the next mouse movement. The only exception is the 5 s wake
+  quiet period below.
+- **No HID read in the first 5 s after returning from idle.** A read issued in
+  the same instant as the first movement competes with the mouse's wake-up
+  input reports and makes the cursor feel sticky. The scheduler blocks **every**
+  read (poll, wake retry, link, charge probe) for `WAKE_SETTLE` (5 s), then
+  resumes normally. The battery may update a few seconds later; the cursor
+  takes priority. A device that has just appeared is still read immediately —
+  the settle only applies to input returning after ≥ 60 s idle.
+- **The firmware power-save timeout is raised to 900 s once per run.** The
+  factory value is 120 s, which is exactly the "first movement after 2-3
+  minutes lags" report: the mouse is asleep before the user comes back. After
+  the first good full read on a dock or 0x00AB receiver, the tray reads
+  `0x07/0x83` and, if the value is lower, sets `0x07/0x03` to the firmware max
+  (900 s). It never writes when the value is already high enough, never does
+  this for the wired PID, and treats a failure as best-effort (do not mark the
+  handle stale or turn a battery read into an error). The CLI can inspect and
+  override it with `--idle-time [SECS]`.
+- **An answered link heartbeat is not a failed read.** Both an up and a down
+  answer prove the HID handle is healthy and clear the failure streak; only an
+  unanswered heartbeat or a failed RF read counts toward
+  `WAKE_RESET_AFTER_FAILURES`. Counting successful probes as failures used to
+  force a full HID reset at every wake.
+- **A known-up link goes straight to the full read.** Do not re-probe a stale
+  dock whose heartbeat already said up: refreshing `link_checked` every 5 s
+  starves the full read forever. A down link keeps re-probing on the 5 s / 15 s
+  cadence.
+- **An idle mouse off the dock is polled every 5 min, not every minute.** A
+  full RF read exists to refresh the level and notice a dock transition; when
+  the user is away and the mouse is already off the dock there is nothing
+  time-critical. Charging while idle keeps the 1 min cadence for the ETA. Any
+  return from ≥ 60 s idle refreshes within the wake settle.
 - **A link-up but unresponsive relay heals itself.** After
   `WAKE_RESET_AFTER_FAILURES` consecutive failed reads (or an exhausted wake
   backoff) with the link up, the tray performs a full HID handle reset (close +
@@ -65,8 +97,8 @@ charging code.
   new timer. The scheduler is unit-tested without hardware (see its `tests`).
 - **The heartbeat must not run on every routine poll.** It is a real USB
   round-trip that competes with input, so the tray asks only while a reading is
-  stale or before the first read. When the link is already known up and the
-  device is healthy, the read goes straight to the RF relay.
+  stale or before the first read. When the link is already known up, the next
+  action is the full RF read, whether the reading is stale or healthy.
 - **A dock whose link stays down while the user is active is surfaced.** The
   tray logs one clear warning after about two minutes; `basilisk-power-cli
   --link` reports the same state on demand. If the mouse is demonstrably on and

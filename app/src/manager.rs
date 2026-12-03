@@ -208,6 +208,35 @@ impl DeviceManager {
         }
     }
 
+    /// Read the device's firmware power-save timeout, in seconds.
+    ///
+    /// A failure does not mark the handle stale: the mouse just answered a
+    /// full battery read, so an error here usually means the model does not
+    /// implement the command, not that the relay is wedged.
+    pub fn get_idle_time(&self, id: u32) -> Option<Result<u16, Box<dyn std::error::Error>>> {
+        let controller = self
+            .device_controllers
+            .iter()
+            .find(|c| c.pid as u32 == id)?;
+        Some(controller.get_idle_time())
+    }
+
+    /// Set the device's firmware power-save timeout, in seconds (60-900).
+    ///
+    /// Like [`Self::get_idle_time`], this never marks the controller stale on
+    /// failure; the caller treats it as best-effort.
+    pub fn set_idle_time(
+        &self,
+        id: u32,
+        seconds: u16,
+    ) -> Option<Result<(), Box<dyn std::error::Error>>> {
+        let controller = self
+            .device_controllers
+            .iter()
+            .find(|c| c.pid as u32 == id)?;
+        Some(controller.set_idle_time(seconds))
+    }
+
     fn matching_devices(api: &HidApi) -> Vec<(&'static DeviceInfo, String)> {
         let razer_devices: HashMap<(u16, u16), &'static DeviceInfo> = RAZER_DEVICE_LIST
             .iter()
