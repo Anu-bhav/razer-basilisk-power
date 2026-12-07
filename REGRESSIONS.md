@@ -11,6 +11,14 @@ charging code.
 - **The dock's own red→green breathing is preserved.** The tray never writes a
   static colour when charging *starts*; it only restores the saved colour when
   charging *stops* (and once on startup).
+- **Reapply LED colours is manual and uses the saved picker colours.** The
+  menu action reads `led-colors.txt` at click time and writes both targets
+  through the tray's already-open controllers (never a second HID handle, never
+  the picker's UI, never a device-read colour or a default). It is independent
+  of charging transitions, so it runs even while the dock is breathing; the
+  automatic resync keeps its existing charging-start exemption. A missing
+  colour or sleeping device is best-effort: log it, do not crash or reset the
+  tray.
 - **Undocking while charging reaches the feed within about 10 s.** The tray
   probes only the charging flag every 5 s and confirms a change on two
   consecutive reads; using the mouse forces a full read within about 5 s of the

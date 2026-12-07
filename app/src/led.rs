@@ -67,26 +67,51 @@ fn config_path() -> Option<PathBuf> {
     crate::system::data_dir().map(|dir| dir.join("led-colors.txt"))
 }
 
-/// The last colour successfully written to a target.
-pub fn saved_color(target: Target) -> Option<Rgb> {
-    let text = fs::read_to_string(config_path()?).ok()?;
+fn read_saved_text() -> Option<String> {
+    fs::read_to_string(config_path()?).ok()
+}
+
+/// Parse one `mouse=`/`dock=` entry from the settings file.
+fn parse_saved_color(text: &str, key: &str) -> Option<Rgb> {
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() == target.key() {
-            let hex = value.trim().trim_start_matches('#');
-            if hex.len() != 6 {
-                return None;
-            }
-            return Some((
-                u8::from_str_radix(&hex[0..2], 16).ok()?,
-                u8::from_str_radix(&hex[2..4], 16).ok()?,
-                u8::from_str_radix(&hex[4..6], 16).ok()?,
-            ));
+        if name.trim() != key {
+            continue;
         }
+        let hex = value.trim().trim_start_matches('#');
+        if hex.len() != 6 {
+            return None;
+        }
+        return Some((
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        ));
     }
     None
+}
+
+/// Every colour the picker/CLI last saved, in mouse-then-dock order.
+fn parse_saved_colors(text: &str) -> Vec<(Target, Rgb)> {
+    [Target::Mouse, Target::Dock]
+        .into_iter()
+        .filter_map(|target| parse_saved_color(text, target.key()).map(|rgb| (target, rgb)))
+        .collect()
+}
+
+/// All colours the picker/CLI last saved, in mouse-then-dock order.
+///
+/// This is the source of truth for both the automatic resync and the tray's
+/// *Reapply LED colours* action. Never read a colour back from the device for
+/// a manual reapply: the dock may already have overwritten it, and the user
+/// asked for the colour chosen in the picker.
+pub fn saved_colors() -> Vec<(Target, Rgb)> {
+    read_saved_text()
+        .as_deref()
+        .map(parse_saved_colors)
+        .unwrap_or_default()
 }
 
 fn set_static(controller: &DeviceController, tid: u8, rgb: Rgb) -> Result<(), String> {
@@ -205,4 +230,46 @@ pub fn reapply(controller: &DeviceController, target: Target, rgb: Rgb) -> Optio
     }
 
     last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_colours_the_picker_saves() {
+        // Exact shape written by `lighting::save_color`: no `#`, lowercase keys.
+        let text = "mouse=160054\ndock=00CAFF\nbrightness=75\n";
+        assert_eq!(
+            parse_saved_colors(text),
+            vec![
+                (Target::Mouse, (0x16, 0x00, 0x54)),
+                (Target::Dock, (0x00, 0xCA, 0xFF)),
+            ]
+        );
+        assert_eq!(parse_saved_color(text, "dock"), Some((0x00, 0xCA, 0xFF)));
+    }
+
+    #[test]
+    fn ignores_other_keys_and_missing_colours() {
+        let text = "brightness=50\nmouse=112233\n";
+        assert_eq!(
+            parse_saved_colors(text),
+            vec![(Target::Mouse, (0x11, 0x22, 0x33))]
+        );
+        assert_eq!(parse_saved_color(text, "dock"), None);
+    }
+
+    #[test]
+    fn accepts_hash_prefix_and_whitespace() {
+        let text = " mouse = #A1B2C3 \n";
+        assert_eq!(parse_saved_color(text, "mouse"), Some((0xA1, 0xB2, 0xC3)));
+    }
+
+    #[test]
+    fn rejects_a_truncated_colour() {
+        let text = "mouse=16005\n";
+        assert_eq!(parse_saved_color(text, "mouse"), None);
+        assert!(parse_saved_colors(text).is_empty());
+    }
 }

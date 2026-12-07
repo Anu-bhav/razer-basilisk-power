@@ -345,6 +345,9 @@ enum WorkerCommand {
     /// Close every HID handle and rebuild the device list. Useful after the
     /// dock or mouse has re-enumerated and a stale handle keeps failing.
     Reconnect,
+    /// Write the picker's saved mouse/dock colours again through the tray's
+    /// open handles, without launching the picker.
+    ReapplyColors,
 }
 
 pub struct TrayInner {
@@ -356,6 +359,7 @@ struct MenuItems {
     status: MenuItem,
     refresh: MenuItem,
     reconnect: MenuItem,
+    reapply_leds: MenuItem,
     open_log: MenuItem,
     diagnostics: MenuItem,
     autostart: CheckMenuItem,
@@ -390,6 +394,7 @@ impl TrayInner {
             status: MenuItem::new("Starting…", false, None),
             refresh: MenuItem::new("Refresh now", true, None),
             reconnect: MenuItem::new("Reconnect devices", true, None),
+            reapply_leds: MenuItem::new("Reapply LED colours", true, None),
             open_log: MenuItem::new("Open log", true, None),
             diagnostics: MenuItem::new("Export diagnostics…", true, None),
             autostart: CheckMenuItem::new(
@@ -408,6 +413,7 @@ impl TrayInner {
             &PredefinedMenuItem::separator(),
             &items.refresh,
             &items.reconnect,
+            &items.reapply_leds,
             &items.open_log,
             &items.diagnostics,
             &items.autostart,
@@ -894,31 +900,13 @@ impl TrayApp {
                 if led_resync {
                     // Re-apply through the controllers the tray already holds:
                     // a fresh handle opened beside them does not reach the
-                    // dock's LED pipeline.
-                    let pending: Vec<(led::Target, led::Rgb)> =
-                        [led::Target::Mouse, led::Target::Dock]
-                            .into_iter()
-                            .filter_map(|target| led::saved_color(target).map(|rgb| (target, rgb)))
-                            .collect();
+                    // dock's LED pipeline. Read the colours from the picker's
+                    // settings file at this moment, then release the device
+                    // lock before the HID writes.
+                    let pending = led::saved_colors();
                     if !pending.is_empty() {
                         drop(guard);
-                        for (target, rgb) in pending {
-                            let Some(controller) = manager.led_controller(target) else {
-                                warn!("led: no open controller for {}", target.key());
-                                continue;
-                            };
-                            let color = led::reapply(controller, target, rgb);
-                            info!(
-                                "led: re-applied {} #{:02X}{:02X}{:02X}; read back {}",
-                                target.key(),
-                                rgb.0,
-                                rgb.1,
-                                rgb.2,
-                                color
-                                    .map(|c| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2))
-                                    .unwrap_or_else(|| "no colour".to_string())
-                            );
-                        }
+                        reapply_saved_colors(&manager, &pending);
                         guard = devices.lock();
                     }
                     led_last_charging = guard
@@ -990,6 +978,20 @@ impl TrayApp {
                         manager.reset();
                         force_refresh = true;
                     }
+                    Ok(WorkerCommand::ReapplyColors) => {
+                        let saved = led::saved_colors();
+                        if saved.is_empty() {
+                            warn!("led: reapply requested but no colours are saved");
+                        } else {
+                            info!("led: reapply requested for {} target(s)", saved.len());
+                            let applied = reapply_saved_colors(&manager, &saved);
+                            info!(
+                                "led: reapply finished; {} of {} target(s) verified",
+                                applied,
+                                saved.len()
+                            );
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -1033,6 +1035,10 @@ impl TrayApp {
 
                     if event.id == menu_items.reconnect.id() {
                         let _ = cmd_tx.send(WorkerCommand::Reconnect);
+                    }
+
+                    if event.id == menu_items.reapply_leds.id() {
+                        let _ = cmd_tx.send(WorkerCommand::ReapplyColors);
                     }
 
                     if event.id == menu_items.open_log.id() {
@@ -1189,6 +1195,37 @@ impl TrayApp {
         tray_icon::Icon::from_rgba(rgba, size, size)
             .map_err(|e| format!("Failed to create icon: {}", e))
     }
+}
+
+/// Write every saved colour once through the tray's existing controllers.
+///
+/// Both the automatic charging-transition resync and the menu action use this
+/// path. Reusing `manager.led_controller` matters on this hardware: a second
+/// handle opened while the tray runs does not reach the dock's LED pipeline.
+/// Returns how many targets echoed their colour back.
+fn reapply_saved_colors(manager: &DeviceManager, saved: &[(led::Target, led::Rgb)]) -> usize {
+    let mut applied = 0;
+    for &(target, rgb) in saved {
+        let Some(controller) = manager.led_controller(target) else {
+            warn!("led: no open controller for {}", target.key());
+            continue;
+        };
+        let color = led::reapply(controller, target, rgb);
+        if color == Some(rgb) {
+            applied += 1;
+        }
+        info!(
+            "led: re-applied {} #{:02X}{:02X}{:02X}; read back {}",
+            target.key(),
+            rgb.0,
+            rgb.1,
+            rgb.2,
+            color
+                .map(|c| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2))
+                .unwrap_or_else(|| "no colour".to_string())
+        );
+    }
+    applied
 }
 
 /// A 0 % report from the dock relay is an RF link blip, not an empty battery

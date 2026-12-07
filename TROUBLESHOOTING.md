@@ -71,6 +71,10 @@ comparison; it breaks across midnight and time zones.
 - Re-apply and read back with:
   `basilisk-power-cli --mouse-color 160054 --dock-color 160054 --brightness 100`
   then `basilisk-power-cli --get-color`.
+- Fastest recovery without the picker: tray menu → **Reapply LED colours**. It
+  reads the saved `mouse=`/`dock=` values and writes both again through the
+  tray's open HID handle. The picker stays authoritative; this action never
+  opens it and never guesses a colour from the device.
 - The picker restores the saved brightness; a dock brightness read may return
   `0` even when the LEDs are on. That is a dock quirk, not a failure.
 - Dock interface 0 is the usable control path on this hardware; interface 1
