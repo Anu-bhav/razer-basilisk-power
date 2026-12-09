@@ -75,6 +75,10 @@ comparison; it breaks across midnight and time zones.
   reads the saved `mouse=`/`dock=` values and writes both again through the
   tray's open HID handle. The picker stays authoritative; this action never
   opens it and never guesses a colour from the device.
+- On boot/reconnect, the tray restores the saved colours automatically only
+  when the mouse is off the dock. If the first charging report says the mouse
+  is docked, the tray leaves the dock's breathing animation alone and restores
+  the colours when charging stops.
 - The picker restores the saved brightness; a dock brightness read may return
   `0` even when the LEDs are on. That is a dock quirk, not a failure.
 - Dock interface 0 is the usable control path on this hardware; interface 1

@@ -7,7 +7,7 @@
 
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)
 ![rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)
-![tests](https://img.shields.io/badge/tests-99%20passing-44D62C)
+![tests](https://img.shields.io/badge/tests-100%20passing-44D62C)
 ![sources](https://img.shields.io/badge/sources-wired%20%7C%20dongle%20%7C%20dock-44D62C)
 ![license](https://img.shields.io/badge/license-MIT-44D62C)
 [![release](https://img.shields.io/github/v/release/Anu-bhav/razer-basilisk-power?color=44D62C&label=release)](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest)
@@ -63,7 +63,7 @@ DLLs.
 | `basilisk-power-cli.exe` | Battery + LED command line tool | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/basilisk-power-cli.exe) |
 | `led-picker.exe` | Mouse + dock colour picker | [Download](https://github.com/Anu-bhav/razer-basilisk-power/releases/latest/download/led-picker.exe) |
 
-Also attached: `BasiliskPower-1.0.9-win64.zip` with all three executables and the
+Also attached: `BasiliskPower-1.0.10-win64.zip` with all three executables and the
 Rainmeter skin, plus `SHA256SUMS.txt` for verification:
 
 ```powershell
@@ -219,7 +219,7 @@ tray menu or run `basilisk-power.exe --install-autostart` once.
   every HID handle and rescans after a replug or re-pair), *Reapply LED colours*
   (rewrites the picker's saved mouse/dock colours through the tray's open HID
   handle, without launching the picker), *Notifications* on/off, *Open log*,
-  *Start with Windows*, *Export diagnostics…*, and a disabled `v1.0.9 (hash)`
+  *Start with Windows*, *Export diagnostics…*, and a disabled `v1.0.10 (hash)`
   build line.
 - **Single instance.** A named mutex is taken *before* the log is opened, so a
   second launch exits quietly without truncating the first instance's log.
@@ -249,8 +249,10 @@ colours. They are stored as `mouse=RRGGBB` / `dock=RRGGBB`, plus
   intermediate positions skipped); only the resting colour is persisted.
 - **Charging animation preserved.** The dock runs its own red→green breathing
   cycle while charging. The tray never writes a static colour when charging
-  *starts*; it restores the saved colour when charging *stops* (and once at
-  startup). So the animation stays intact and the LEDs return to your colour.
+  *starts*; it restores the saved colour when charging *stops*. A boot or
+  reconnect while the mouse is already on the dock is treated as charging, so
+  the animation is left alone. A boot or reconnect with the mouse already off
+  the dock restores both saved colours once.
 - **Reapply without opening the picker.** Tray menu → *Reapply LED colours*
   reads the saved mouse/dock colours from `led-colors.txt` at click time and
   writes both targets again through the tray's already-open HID controllers.
@@ -542,7 +544,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "$stage\verify.ps1"
 invariants behind these checks live in [`REGRESSIONS.md`](REGRESSIONS.md).
 
 Every executable carries the checked-out commit: `--version`, the tray menu and
-the startup log all report `1.0.9 (hash)`. Rebuild and redeploy after a commit
+the startup log all report `1.0.10 (hash)`. Rebuild and redeploy after a commit
 if you rely on that stamp.
 
 ## 2026-11 hardening pass

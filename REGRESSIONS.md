@@ -9,8 +9,10 @@ charging code.
 - **Resting LEDs stay purple `#160054`** unless the user explicitly changes
   them. No colour drift on restart, dock, undock, or charging stop.
 - **The dock's own red→green breathing is preserved.** The tray never writes a
-  static colour when charging *starts*; it only restores the saved colour when
-  charging *stops* (and once on startup).
+  static colour when charging *starts*; it restores the saved colour when
+  charging *stops*. A first observation with the mouse already off the dock
+  also restores it; a first observation on the dock does not, because
+  breathing has priority while charging.
 - **Reapply LED colours is manual and uses the saved picker colours.** The
   menu action reads `led-colors.txt` at click time and writes both targets
   through the tray's already-open controllers (never a second HID handle, never

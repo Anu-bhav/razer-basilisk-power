@@ -857,44 +857,43 @@ impl TrayApp {
                     next_battery_poll = now;
                 }
 
-                // Put the saved static colours back after a charging
-                // transition, which is when the dock re-asserts its own LED
-                // state. Checked per device so a transition on one is not
-                // masked by another.
+                // Restore the saved static colours when the mouse is off the
+                // dock; keep the dock's breathing animation while it is on it.
+                //
+                // The hardware exposes no separate dock-presence signal, so
+                // the firmware charging flag is the on-dock proxy used here
+                // and in `feed::source_of`. Remember that state for every live
+                // device each tick, so a transition is not masked because a
+                // previous restore was skipped (for example while charging).
                 let mut led_resync = false;
                 for (&id, device) in guard.iter() {
                     if device.stale {
                         continue;
                     }
-                    // A first reading after a reconnect is as good a moment to
-                    // re-apply as a charging flip: the dock re-asserts its LED
-                    // state when the RF link comes back too.
-                    match led_last_charging.get(&id) {
-                        Some(previous) if *previous == device.is_charging => {}
-                        // Previous state was charging and now it is not: the
-                        // mouse was lifted off the dock, so any colour the
-                        // dock left behind should be replaced with ours.
-                        Some(true) => led_resync = true,
-                        // Previous state was not charging and now it is: the
-                        // dock is starting its own breathing effect. Leave it
-                        // alone -- re-applying here is what made the dock
-                        // snap back to purple instead of breathing.
-                        Some(false) => {}
-                        // First reading after startup: the dock may have left
-                        // a stale colour, so put ours back.
-                        None => led_resync = true,
+                    if should_restore_led_preset(
+                        led_last_charging.get(&id).copied(),
+                        device.is_charging,
+                    ) {
+                        led_resync = true;
                     }
                 }
-                // Once every live device has answered, put the saved colours
-                // down once so a tray restart cannot leave the LEDs on
-                // whatever the dock was last showing.
+                let led_charging_now: HashMap<u32, bool> = guard
+                    .iter()
+                    .filter(|(_, d)| !d.stale)
+                    .map(|(&id, d)| (id, d.is_charging))
+                    .collect();
+                // Once every live device has answered, a restart with the mouse
+                // off the dock gets its colours back too. Charging is excluded:
+                // the manual rule above must never fight the dock's breathing.
                 let all_have_readings = !guard.is_empty()
                     && guard
                         .values()
                         .all(|d| !d.stale && d.battery_level.is_some());
                 if read_this_round && !led_synced && all_have_readings {
                     led_synced = true;
-                    led_resync = true;
+                    if led_charging_now.values().all(|charging| !*charging) {
+                        led_resync = true;
+                    }
                 }
 
                 if led_resync {
@@ -909,12 +908,10 @@ impl TrayApp {
                         reapply_saved_colors(&manager, &pending);
                         guard = devices.lock();
                     }
-                    led_last_charging = guard
-                        .iter()
-                        .filter(|(_, d)| !d.stale)
-                        .map(|(&id, d)| (id, d.is_charging))
-                        .collect();
                 }
+                // Remember the state whether or not a restore ran, so a
+                // charging boot is later recognised as a real undock.
+                led_last_charging = led_charging_now;
 
                 for (kind, name) in debouncer.drain_due(now) {
                     if notifications_enabled.load(Ordering::Relaxed) {
@@ -1194,6 +1191,28 @@ impl TrayApp {
 
         tray_icon::Icon::from_rgba(rgba, size, size)
             .map_err(|e| format!("Failed to create icon: {}", e))
+    }
+}
+
+/// Decide whether the automatic restore should rewrite the saved colours.
+///
+/// The Mouse Dock Pro has no dock-presence signal, so the firmware charging
+/// flag is used as the "mouse is on the dock" proxy (same rule as
+/// [`crate::feed::source_of`]): while it reports charging, the dock's red to
+/// green breathing must be left alone.
+///
+/// Restore only on transitions into off-dock, plus the first observation when
+/// the mouse is already off dock. A stable off-dock tick never rewrites: the
+/// LED write costs several HID round-trips on the dock's relay and would
+/// otherwise run on every worker tick.
+pub fn should_restore_led_preset(previous: Option<bool>, charging: bool) -> bool {
+    match previous {
+        // A boot/reconnect with the mouse off the dock.
+        None => !charging,
+        // The mouse was charging on the dock and has been lifted off.
+        Some(true) => !charging,
+        // Charging starts, stays on the dock, or stays off it: leave it alone.
+        Some(false) => false,
     }
 }
 
@@ -1678,6 +1697,21 @@ mod tests {
         let line = tooltip_line(&device);
         assert!(line.contains('⚡'), "line was {line}");
         assert!(line.contains("40 min"), "line was {line}");
+    }
+
+    #[test]
+    fn led_restore_runs_only_when_the_mouse_is_off_the_dock() {
+        // Boot/reconnect with the mouse already off the dock.
+        assert!(should_restore_led_preset(None, false));
+        // Boot on the dock: preserve the charging breathing animation.
+        assert!(!should_restore_led_preset(None, true));
+        // Charging -> off-dock: the real undock case.
+        assert!(should_restore_led_preset(Some(true), false));
+        // Charging continues or starts: never fight the dock animation.
+        assert!(!should_restore_led_preset(Some(true), true));
+        assert!(!should_restore_led_preset(Some(false), true));
+        // Stable off-dock state: do not rewrite on every worker tick.
+        assert!(!should_restore_led_preset(Some(false), false));
     }
 
     #[test]
